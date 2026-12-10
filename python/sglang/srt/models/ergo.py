@@ -534,6 +534,8 @@ class ErgoMoEFeedForward(nn.Module):
             no_combine=True,
             no_combine_rows=True,
         )
+        if type(self.experts.quant_method) is Mxfp4MoEMethod:
+            self.experts.quant_method.in_place_expert_loads = True
         self.expert_output_norm = ErgoNormScale((num_experts, hidden_size))
         # Sharded along the intermediate dim, the attention TP group reduces the
         # output before it is normalized; otherwise every rank holds it whole.
@@ -986,9 +988,16 @@ def _load_experts(
     checkpoints."""
     param = _expert_stack_params(module)[leaf_name]
     stack = param.data
-    if not module.quantize_experts_on_load and experts.dtype != param.dtype:
+    quant_method = module.experts.quant_method
+    in_place = (
+        isinstance(quant_method, Mxfp4MoEMethod)
+        and quant_method.loads_experts_in_place()
+    )
+    expected_dtype = torch.uint8 if in_place else param.dtype
+    if not module.quantize_experts_on_load and experts.dtype != expected_dtype:
         raise ValueError(
-            f"Ergo expert stack {leaf_name} is {experts.dtype}, expected {param.dtype}"
+            f"Ergo expert stack {leaf_name} is {experts.dtype}, "
+            f"expected {expected_dtype}"
         )
     first_id = max(first_expert_id, module.first_local_expert_id)
     end_id = min(first_expert_id + experts.shape[0], module.end_local_expert_id)
@@ -1002,6 +1011,14 @@ def _load_experts(
     # Packed weights and UE8M0 scales already store the input dimension last.
     if module.quantize_experts_on_load or not _is_quantized_stack(param):
         local_experts = local_experts.transpose(1, 2)
+    if in_place:
+        quant_method.load_checkpoint_experts_(
+            param,
+            local_slice=local_slice,
+            experts=local_experts,
+            is_scale=leaf_name.endswith("_scale"),
+        )
+        return range(first_id, end_id)
     if not module.quantize_experts_on_load:
         stack[local_slice].copy_(local_experts)
         return range(first_id, end_id)

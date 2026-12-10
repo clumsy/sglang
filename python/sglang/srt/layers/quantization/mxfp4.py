@@ -194,6 +194,21 @@ def _get_flashinfer_mxfp4_device_permute_indices(
     return cached_device_indices
 
 
+_TRTLLM_MXFP4_EPILOGUE_TILE_M = 128  # depends on the kernel internals
+
+
+def _shuffle_mxfp4_expert_for_trtllm(
+    expert: torch.Tensor, *, is_scale: bool
+) -> torch.Tensor:
+    permute_indices = _get_flashinfer_mxfp4_device_permute_indices(
+        expert,
+        _TRTLLM_MXFP4_EPILOGUE_TILE_M,
+        num_elts_per_sf=16 if is_scale else None,
+    )
+    shuffled = expert[permute_indices].contiguous()
+    return nvfp4_block_scale_interleave(shuffled) if is_scale else shuffled
+
+
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
         CombineInput,
@@ -385,6 +400,9 @@ class Mxfp4Config(QuantizationConfig):
 
 
 class Mxfp4MoEMethod(FusedMoEMethodBase):
+    in_place_expert_loads: bool = False
+    _trtllm_layout_built: bool = False
+
     def __init__(
         self,
         prefix: str,
@@ -655,6 +673,36 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             layer.register_parameter("w2_weight_bias", w2_weight_bias)
             set_weight_attrs(w2_weight_bias, extra_weight_attrs)
 
+    def loads_experts_in_place(self) -> bool:
+        return self.in_place_expert_loads and self._trtllm_layout_built
+
+    def load_checkpoint_experts_(
+        self,
+        param: Parameter,
+        *,
+        local_slice: slice,
+        experts: torch.Tensor,
+        is_scale: bool,
+    ) -> None:
+        if not self.loads_experts_in_place():
+            raise ValueError("load_checkpoint_experts_ needs built trtllm-gen experts")
+        if self.moe_runner_config.is_gated:
+            raise NotImplementedError(
+                "In-place trtllm-gen loads need non-gated experts"
+            )
+        target = param.data.view(torch.uint8)[local_slice]
+        source = experts.view(torch.uint8)
+        if source.shape != target.shape:
+            raise ValueError(
+                f"MXFP4 experts have shape {tuple(source.shape)}, "
+                f"expected {tuple(target.shape)}"
+            )
+        for expert, out in zip(source, target):
+            shuffled = _shuffle_mxfp4_expert_for_trtllm(
+                expert.to(out.device), is_scale=is_scale
+            )
+            out.copy_(shuffled.reshape(out.shape))
+
     def process_weights_after_loading(self, layer):
         if get_moe_a2a_backend().is_mori() and hasattr(layer, "dispatcher"):
             # Resolve MORI dtype overrides and build the EPv2 op before KV cache
@@ -756,6 +804,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             self._process_weights_for_sm120_cutlass(layer)
             return
         if self.use_flashinfer:
+            if self.loads_experts_in_place():
+                return
             # Per-expert buffers are local (create_weights receives num_local_experts).
             E = layer.num_local_experts
             _alpha = getattr(layer.moe_runner_config, "gemm1_alpha", None) or 1.702
@@ -870,47 +920,25 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             gemm2_scales_mxfp4_shuffled = []
             gemm1_bias_shuffled = []
             gemm2_bias_shuffled = []
-            epilogue_tile_m = 128  # FIXME: this depends on the kernel internals
-            w13_weight_permute_indices = _get_flashinfer_mxfp4_device_permute_indices(
-                w13_weight[0].view(torch.uint8),
-                epilogue_tile_m,
-            )
-            w13_scale_permute_indices = _get_flashinfer_mxfp4_device_permute_indices(
-                w13_weight_scale[0].view(torch.uint8),
-                epilogue_tile_m,
-                num_elts_per_sf=16,
-            )
             w13_bias_permute_indices = _get_flashinfer_mxfp4_device_permute_indices(
                 w13_bias[0].reshape(-1, 1),
-                epilogue_tile_m,
-            )
-
-            w2_weight_permute_indices = _get_flashinfer_mxfp4_device_permute_indices(
-                w2_weight[0].view(torch.uint8),
-                epilogue_tile_m,
-            )
-            w2_scale_permute_indices = _get_flashinfer_mxfp4_device_permute_indices(
-                w2_weight_scale[0].view(torch.uint8),
-                epilogue_tile_m,
-                num_elts_per_sf=16,
+                _TRTLLM_MXFP4_EPILOGUE_TILE_M,
             )
             w2_bias_permute_indices = _get_flashinfer_mxfp4_device_permute_indices(
                 w2_bias[0].reshape(-1, 1),
-                epilogue_tile_m,
+                _TRTLLM_MXFP4_EPILOGUE_TILE_M,
             )
 
             for i in range(E):
                 gemm1_weights_mxfp4_shuffled.append(
-                    w13_weight[i]
-                    .view(torch.uint8)[w13_weight_permute_indices]
-                    .contiguous()
+                    _shuffle_mxfp4_expert_for_trtllm(
+                        w13_weight[i].view(torch.uint8), is_scale=False
+                    )
                 )
 
                 gemm1_scales_mxfp4_shuffled.append(
-                    nvfp4_block_scale_interleave(
-                        w13_weight_scale[i]
-                        .view(torch.uint8)[w13_scale_permute_indices]
-                        .contiguous()
+                    _shuffle_mxfp4_expert_for_trtllm(
+                        w13_weight_scale[i].view(torch.uint8), is_scale=True
                     )
                 )
 
@@ -919,16 +947,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 )
 
                 gemm2_weights_mxfp4_shuffled.append(
-                    w2_weight[i]
-                    .view(torch.uint8)[w2_weight_permute_indices]
-                    .contiguous()
+                    _shuffle_mxfp4_expert_for_trtllm(
+                        w2_weight[i].view(torch.uint8), is_scale=False
+                    )
                 )
 
                 gemm2_scales_mxfp4_shuffled.append(
-                    nvfp4_block_scale_interleave(
-                        w2_weight_scale[i]
-                        .view(torch.uint8)[w2_scale_permute_indices]
-                        .contiguous()
+                    _shuffle_mxfp4_expert_for_trtllm(
+                        w2_weight_scale[i].view(torch.uint8), is_scale=True
                     )
                 )
 
@@ -992,6 +1018,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 intermediate_size=self.intermediate_size_per_partition,
                 precision=self.flashinfer_mxfp4_moe_precision,
             )
+            self._trtllm_layout_built = True
             return
         if self.use_aiter_moe:
             if getattr(layer, "w13_weight_bias", None) is not None:
